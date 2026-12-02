@@ -129,6 +129,8 @@ class PlayerActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        // Posters are not on screen while watching: give their memory to the player.
+        runCatching { coil.Coil.imageLoader(this).memoryCache?.clear() }
         val queue = Playback.queue
         if (queue.isEmpty()) {
             finish(); return
@@ -162,10 +164,14 @@ class PlayerActivity : ComponentActivity() {
         // Films and episodes can keep more of what comes next in memory, so a slow patch of the
         // connection is ridden out; capped by size so a 4K film cannot use up the memory.
         val vodAhead = if (live) 0 else store.vodBuffer.value * 1000
+        // The player shares memory with the whole catalogue, so what it keeps loaded is capped
+        // (64 MB is about 50 s of a 10 Mbit/s channel); left alone it may take over 130 MB.
+        val heap = Runtime.getRuntime().maxMemory()
         val loadControl = DefaultLoadControl.Builder().apply {
+            setTargetBufferBytes((heap / 6).coerceAtMost(64L * 1024 * 1024).toInt())
             if (ahead > 0) setBufferDurationsMs(maxOf(60_000, ahead * 2), maxOf(90_000, ahead * 3), ahead, ahead)
             if (vodAhead > 0) {
-                val cap = (Runtime.getRuntime().maxMemory() / 3).coerceAtMost(200L * 1024 * 1024).toInt()
+                val cap = (heap / 4).coerceAtMost(160L * 1024 * 1024).toInt()
                 setBufferDurationsMs(vodAhead, vodAhead, 2_500, 5_000)
                 setTargetBufferBytes(cap)
                 setPrioritizeTimeOverSizeThresholds(false)

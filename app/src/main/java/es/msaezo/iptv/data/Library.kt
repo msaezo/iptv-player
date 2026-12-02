@@ -20,34 +20,42 @@ data class LibraryFilter(
  * - movie versions merged into [Movie] titles,
  * - episodes merged into [Show]s with [Episode]s holding every version.
  */
-class Library(
-    entries: List<Entry>,
-    val epgUrl: String? = null,
-    seriesSources: List<SeriesSource> = emptyList(),
-) {
-
-    val live: List<Entry> = entries.filter { it.type == ContentType.LIVE }
-    val movies: List<Movie>
-    val shows: List<Show>
-
+class Library private constructor(
+    val live: List<Entry>,
+    val movies: List<Movie>,
+    val shows: List<Show>,
     /** How many movie/series streams exist per language (for the Settings checklist). */
-    val languageCounts: Map<String, Int>
-
-    val totalCount = entries.size + seriesSources.size
-
-    init {
-        val movieEntries = entries.filter { it.type == ContentType.MOVIE }
-        val episodeEntries = entries.filter { it.type == ContentType.SERIES }
-        movies = mergeMovies(movieEntries)
-        shows = mergeShows(episodeEntries) + mergeSeriesSources(seriesSources)
-        languageCounts = ((movieEntries + episodeEntries).map { it.language } + seriesSources.map { it.language })
-            .groupingBy { it }.eachCount()
-            .entries.sortedByDescending { it.value }.associate { it.key to it.value }
-    }
+    val languageCounts: Map<String, Int>,
+    val totalCount: Int,
+    val epgUrl: String?,
+) {
+    /**
+     * The same catalogue with a new channel list. Films and series are shared, not rebuilt,
+     * so the hourly channel refresh does not need memory for a second copy of everything.
+     */
+    fun withLive(newLive: List<Entry>): Library =
+        Library(newLive, movies, shows, languageCounts, totalCount - live.size + newLive.size, epgUrl)
 
     fun view(filter: LibraryFilter): LibraryView = LibraryView(this, filter)
 
     companion object {
+        operator fun invoke(
+            entries: List<Entry>,
+            epgUrl: String? = null,
+            seriesSources: List<SeriesSource> = emptyList(),
+        ): Library {
+            val movieEntries = entries.filter { it.type == ContentType.MOVIE }
+            val episodeEntries = entries.filter { it.type == ContentType.SERIES }
+            val languageCounts = ((movieEntries + episodeEntries).map { it.language } + seriesSources.map { it.language })
+                .groupingBy { it }.eachCount()
+                .entries.sortedByDescending { it.value }.associate { it.key to it.value }
+            return Library(
+                entries.filter { it.type == ContentType.LIVE },
+                mergeMovies(movieEntries),
+                mergeShows(episodeEntries) + mergeSeriesSources(seriesSources),
+                languageCounts, entries.size + seriesSources.size, epgUrl,
+            )
+        }
         private val marks = Regex("\\p{Mn}+")
         fun normalize(s: String): String =
             Normalizer.normalize(s, Normalizer.Form.NFD).replace(marks, "").lowercase()

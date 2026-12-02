@@ -130,7 +130,8 @@ class PlaylistRepository(
                 if (!changed) return@launch
                 val rest = snap.entries.filter { it.type != ContentType.LIVE }
                 val fresh = Snapshot(snap.source, snap.savedAt, snap.epgUrl, live + rest, snap.series)
-                publish(fresh)
+                val lib = (_state.value as? State.Ready)?.library
+                publish(fresh, lib?.withLive(live))
                 Snapshot.write(snapshotFile, fresh)
             } catch (e: CancellationException) {
                 throw e
@@ -140,14 +141,16 @@ class PlaylistRepository(
         }
     }
 
-    private fun publish(snap: Snapshot) {
-        val library = Library(snap.entries, snap.epgUrl, snap.series)
+    private fun publish(snap: Snapshot, reuse: Library? = null) {
+        val library = reuse ?: Library(snap.entries, snap.epgUrl, snap.series)
         val view = library.view(LibraryFilter(store.languages.value))
         current = snap
         account = XtreamAccount.fromUrl(snap.source)
         episodeCache.clear()
         _view.value = view
         _state.value = State.Ready(library)
+        // Organise the channels straight away in the background, so Live TV opens ready.
+        scope.launch(worker) { runCatching { view.liveGuide } }
         _lastUpdated.value = snap.savedAt
         if (liveRefreshedAt < snap.savedAt) liveRefreshedAt = snap.savedAt
     }

@@ -30,6 +30,12 @@ class IptvApp : Application() {
     lateinit var epg: EpgRepository
         private set
 
+    /** Android asks for memory back before it would close the app: drop the pictures kept in memory. */
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        if (level >= TRIM_MEMORY_RUNNING_LOW) runCatching { coil.Coil.imageLoader(this).memoryCache?.clear() }
+    }
+
     override fun onCreate() {
         super.onCreate()
         instance = this
