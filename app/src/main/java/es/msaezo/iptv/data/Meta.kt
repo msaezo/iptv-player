@@ -9,6 +9,12 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.asCoroutineDispatcher
+import kotlinx.coroutines.ensureActive
+import java.util.concurrent.Executors
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
@@ -105,15 +111,25 @@ class MetaRepository(
     private val _known = MutableStateFlow<Map<String, TmdbItem>>(emptyMap())
     val known: StateFlow<Map<String, TmdbItem>> = _known.asStateFlow()
 
+    /** One low-priority thread: hundreds of saved answers are read here just as the home screen opens. */
+    private val worker = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "collections").apply { priority = Thread.MIN_PRIORITY; isDaemon = true }
+    }.asCoroutineDispatcher()
+
     private val detailsCache = ConcurrentHashMap<String, MetaDetails>()
 
     init {
+        scope.launch(Dispatchers.IO) {
+            val old = System.currentTimeMillis() - 45 * 24 * 3_600_000L
+            runCatching { cacheDir.listFiles()?.forEach { if (it.lastModified() < old) it.delete() } }
+        }
         scope.launch {
-            combine(repo.view, store.tmdbKey) { v, k -> v to k }.collectLatest { (view, key) ->
-                if (view == null || key.isBlank()) {
+            // Only when the films and series change: new channels don't affect the collections.
+            combine(repo.view.map { it?.vod }.distinctUntilChanged(), store.tmdbKey) { v, k -> v to k }.collectLatest { (vod, key) ->
+                if (vod == null || key.isBlank()) {
                     _collections.value = emptyList()
                 } else {
-                    resolveAll(view, key)
+                    resolveAll(vod, key)
                 }
             }
         }
@@ -121,15 +137,22 @@ class MetaRepository(
 
     // --- collections --------------------------------------------------------------------
 
-    private suspend fun resolveAll(view: LibraryView, key: String) = withContext(Dispatchers.IO) {
+    private suspend fun resolveAll(vod: Vod, key: String) = withContext(worker) {
         _loading.value = true
         _lastError.value = null
-        val matcher = Matcher(view)
+        val matcher = Matcher(vod)
+        // The first time rows appear as they are ready, a few at a time (each change redraws the
+        // screen). Afterwards the old ones stay until the new ones are complete.
+        val showPartial = _collections.value.isEmpty()
+        var shownAt = System.currentTimeMillis()
+        var failures = 0
         val out = ArrayList<ResolvedCollection>()
         val known = HashMap<String, TmdbItem>()
         for (def in Collections.all) {
+            ensureActive()
             try {
                 val items = fetchCollection(def, key)
+                failures = 0
                 val movies = LinkedHashMap<String, Movie>()
                 val shows = LinkedHashMap<String, Show>()
                 var backdrop: String? = null
@@ -145,17 +168,21 @@ class MetaRepository(
                 }
                 if (movies.size + shows.size >= 3) {
                     out += ResolvedCollection(def, movies.values.toList(), shows.values.toList(), backdrop)
-                    _collections.value = out.toList()
-                    _known.value = known.toMap()
+                    if (showPartial && System.currentTimeMillis() - shownAt > 1500) {
+                        shownAt = System.currentTimeMillis()
+                        _known.update { it + known }
+                        _collections.value = out.toList()
+                    }
                 }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
                 _lastError.value = e.message
-                if (e is AuthException) break
+                if (e is AuthException || ++failures >= 3) break // wrong key, or no connection
             }
         }
-        _known.value = known.toMap()
+        _known.update { it + known }
+        if (out.isNotEmpty() || showPartial) _collections.value = out.toList()
         _loading.value = false
     }
 
@@ -233,7 +260,7 @@ class MetaRepository(
                     ratings = ratings,
                 )
                 detailsCache[id] = result
-                _known.value = _known.value + (id to item)
+                _known.update { it + (id to item) }
                 result
             } catch (e: CancellationException) {
                 throw e
@@ -245,25 +272,20 @@ class MetaRepository(
 
     // --- recommendations ----------------------------------------------------------------
 
-    @Volatile private var matcherCache: Pair<LibraryView, Matcher>? = null
-    private fun matcherFor(view: LibraryView): Matcher {
-        matcherCache?.let { if (it.first === view) return it.second }
-        return Matcher(view).also { matcherCache = view to it }
-    }
-
     /** Titles from the catalogue that TMDB recommends after [movie]; same-pack titles as a fallback. */
     suspend fun similarMovies(movie: Movie): List<Movie> = withContext(Dispatchers.IO) {
         val view = repo.view.value ?: return@withContext emptyList()
+        val matcher = Matcher(view.vod)
         val out = LinkedHashMap<String, Movie>()
         recommended("movie", movie.id, movie.title, movie.year) { item ->
-            matcherFor(view).movie(item)?.takeIf { it.id != movie.id }?.let { m ->
+            matcher.movie(item)?.takeIf { it.id != movie.id }?.let { m ->
                 if (out.putIfAbsent(m.id, m) == null) m.id else null
             }
         }
         if (out.size < 6) {
             val group = movie.versions.first().group
-            view.movieCategories.firstOrNull { it.name == group }?.items.orEmpty()
-                .filter { it.id != movie.id && it.poster != null }.take(18)
+            view.movies.asSequence()
+                .filter { m -> m.id != movie.id && m.poster != null && m.versions.any { it.group == group } }.take(18)
                 .forEach { out.putIfAbsent(it.id, it) }
         }
         out.values.take(24)
@@ -271,16 +293,17 @@ class MetaRepository(
 
     suspend fun similarShows(show: Show): List<Show> = withContext(Dispatchers.IO) {
         val view = repo.view.value ?: return@withContext emptyList()
+        val matcher = Matcher(view.vod)
         val out = LinkedHashMap<String, Show>()
         recommended("tv", show.id, show.name, show.year) { item ->
-            matcherFor(view).show(item)?.takeIf { it.id != show.id }?.let { s ->
+            matcher.show(item)?.takeIf { it.id != show.id }?.let { s ->
                 if (out.putIfAbsent(s.id, s) == null) s.id else null
             }
         }
         if (out.size < 6) {
             val group = show.groups.firstOrNull()
-            view.showCategories.firstOrNull { it.name == group }?.items.orEmpty()
-                .filter { it.id != show.id && it.poster != null }.take(18)
+            view.shows.asSequence()
+                .filter { it.id != show.id && it.poster != null && group in it.groups }.take(18)
                 .forEach { out.putIfAbsent(it.id, it) }
         }
         out.values.take(24)
@@ -306,7 +329,7 @@ class MetaRepository(
                 }
                 if (found.size >= 14) break
             }
-            if (found.isNotEmpty()) _known.value = _known.value + found
+            if (found.isNotEmpty()) _known.update { it + found }
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
@@ -395,23 +418,33 @@ class MetaRepository(
             } catch (_: Exception) {
             }
         }
+        return try {
+            download(url, file, headers)
+        } catch (e: java.io.IOException) {
+            // No connection right now: an old answer is better than none.
+            if (!file.exists()) throw e
+            try { JSONObject(file.readText()) } catch (_: org.json.JSONException) { throw e }
+        }
+    }
+
+    private fun download(url: String, file: File, headers: Map<String, String>): JSONObject? {
         val conn = (URL(url).openConnection() as HttpURLConnection).apply {
             connectTimeout = 15_000
             readTimeout = 20_000
             setRequestProperty("Accept", "application/json")
             headers.forEach { (k, v) -> setRequestProperty(k, v) }
         }
-        try {
-            val code = conn.responseCode
+        val code = conn.responseCode
+        if (code != 200) {
+            conn.disconnect()
             if (code == 401) throw AuthException("TMDB/OMDb key rejected (HTTP 401)")
             if (code == 404) return null
-            if (code != 200) throw java.io.IOException("HTTP $code")
-            val text = conn.inputStream.bufferedReader().use { it.readText() }
-            file.writeText(text)
-            return JSONObject(text)
-        } finally {
-            conn.disconnect()
+            throw java.io.IOException("HTTP $code")
         }
+        // Read to the end without disconnecting, so the next request reuses the connection.
+        val text = conn.inputStream.bufferedReader().use { it.readText() }
+        file.writeText(text)
+        return JSONObject(text)
     }
 
     private fun enc(s: String) = URLEncoder.encode(s, "UTF-8")
@@ -425,23 +458,31 @@ class MetaRepository(
 }
 
 /** Matches TMDB results to titles present in the (filtered) playlist. */
-class Matcher(view: LibraryView) {
-    private val movieIdx: Map<String, List<Movie>> = view.movies.groupBy { it.id.substringBeforeLast('|') }
-    private val showIdx: Map<String, List<Show>> = view.shows.groupBy { it.id.removePrefix("x:") }
+class Matcher(private val vod: Vod) {
+    // The same title comes back in many collections; working out its key is the slow part.
+    private val movies = HashMap<Int, Movie?>()
+    private val shows = HashMap<Int, Show?>()
 
     fun movie(item: TmdbItem): Movie? {
-        val keys = listOf(item.title, item.originalTitle).filter { it.isNotBlank() }.map { Tags.mergeKey(it) }.distinct()
-        val candidates = keys.flatMap { movieIdx[it].orEmpty() }
+        if (item.id in movies) return movies[item.id]
+        return findMovie(item).also { movies[item.id] = it }
+    }
+
+    fun show(item: TmdbItem): Show? {
+        if (item.id in shows) return shows[item.id]
+        return keysOf(item).firstNotNullOfOrNull { vod.showByKey(it) }.also { shows[item.id] = it }
+    }
+
+    private fun keysOf(item: TmdbItem) =
+        listOf(item.title, item.originalTitle).filter { it.isNotBlank() }.distinct().map { Tags.mergeKey(it) }.distinct()
+
+    private fun findMovie(item: TmdbItem): Movie? {
+        val candidates = keysOf(item).flatMap { vod.moviesByKey(it) }
         if (candidates.isEmpty()) return null
         val y = item.year ?: return candidates.first()
         return candidates.firstOrNull { it.year == y }
             ?: candidates.firstOrNull { it.year != null && kotlin.math.abs(it.year - y) <= 1 }
             ?: candidates.firstOrNull { it.year == null }
-    }
-
-    fun show(item: TmdbItem): Show? {
-        val keys = listOf(item.title, item.originalTitle).filter { it.isNotBlank() }.map { Tags.mergeKey(it) }.distinct()
-        return keys.firstNotNullOfOrNull { showIdx[it]?.firstOrNull() }
     }
 }
 

@@ -10,6 +10,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.drop
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
@@ -55,7 +56,13 @@ class PlaylistRepository(
     /** The provider login behind the current catalogue, when it came from an Xtream panel. */
     val xtreamAccount: XtreamAccount? get() = account
     @Volatile private var current: Snapshot? = null
-    private val episodeCache = java.util.concurrent.ConcurrentHashMap<String, Show>()
+    /** The last series opened, with their episodes. */
+    private val episodeCache = java.util.Collections.synchronizedMap(object : LinkedHashMap<String, Show>(16, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Show>) = size > 20
+    })
+
+    /** True while something is being watched: the memory and the processor belong to the player then. */
+    val playing = MutableStateFlow(false)
 
     /** One low-priority thread, so organising the catalogue never fights with the UI. */
     private val worker = Executors.newSingleThreadExecutor { r ->
@@ -64,6 +71,7 @@ class PlaylistRepository(
 
     init {
         scope.launch { store.languages.drop(1).collect { refilter() } }
+        scope.launch(Dispatchers.IO) { runCatching { xtream.trimCache() } }
         if (store.playlistUrl.value.isNotBlank()) load(forceDownload = false)
     }
 
@@ -93,7 +101,9 @@ class PlaylistRepository(
                         background = true
                     }
                 }
+                if (background) playing.first { !it }
                 val fresh = refresh(url, background)
+                if (background) playing.first { !it }
                 publish(fresh)
                 _refreshing.value = null
             } catch (e: CancellationException) {
@@ -107,6 +117,18 @@ class PlaylistRepository(
         }
     }
 
+    private var refreshTriedAt = 0L
+
+    /** The app can stay open for days on a TV: refresh a catalogue that got old meanwhile. */
+    fun refreshIfStale() {
+        val snap = current ?: return
+        val now = System.currentTimeMillis()
+        if (_state.value !is State.Ready || job?.isActive == true || !snap.source.startsWith("http")) return
+        if (now - snap.savedAt < AUTO_REFRESH_MS || now - refreshTriedAt < LIVE_REFRESH_MS) return
+        refreshTriedAt = now
+        load(forceDownload = true)
+    }
+
     @Volatile private var liveRefreshedAt = 0L
     private var liveJob: Job? = null
 
@@ -117,13 +139,14 @@ class PlaylistRepository(
     fun refreshLiveIfStale() {
         val snap = current ?: return
         val acc = account ?: return
-        if (_state.value !is State.Ready || job?.isActive == true || liveJob?.isActive == true) return
+        if (_state.value !is State.Ready || job?.isActive == true || liveJob?.isActive == true || playing.value) return
         if (System.currentTimeMillis() - liveRefreshedAt < LIVE_REFRESH_MS) return
         liveJob = scope.launch(worker) {
             try {
                 val old = HashMap<String, Entry>()
                 for (e in snap.entries) if (e.type == ContentType.LIVE) old[e.url] = e
                 val live = xtream.loadLive(acc, old)
+                playing.first { !it }
                 if (live.isEmpty() || current !== snap) return@launch
                 val changed = live.size != old.size || live.any { old[it.url] !== it }
                 liveRefreshedAt = System.currentTimeMillis()
@@ -143,10 +166,12 @@ class PlaylistRepository(
 
     private fun publish(snap: Snapshot, reuse: Library? = null) {
         val library = reuse ?: Library(snap.entries, snap.epgUrl, snap.series)
-        val view = library.view(LibraryFilter(store.languages.value))
+        val before = _view.value
+        val view = library.view(LibraryFilter(store.languages.value), before)
+        view.vod.warm()
         current = snap
         account = XtreamAccount.fromUrl(snap.source)
-        episodeCache.clear()
+        if (view.vod !== before?.vod) episodeCache.clear()
         _view.value = view
         _state.value = State.Ready(library)
         // Organise the channels straight away in the background, so Live TV opens ready.

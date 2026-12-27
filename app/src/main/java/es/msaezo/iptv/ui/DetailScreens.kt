@@ -291,10 +291,11 @@ fun ShowDetailScreen(id: String, view: LibraryView, nav: Nav, wide: Boolean) {
     if (!base.needsLoading) {
         ShowDetailContent(base, nav, wide); return
     }
-    var loaded by remember(id, view) { mutableStateOf<Show?>(null) }
-    var error by remember(id, view) { mutableStateOf<String?>(null) }
+    // Tied to the series, not to the whole catalogue: the hourly channel refresh must not reload this page.
+    var loaded by remember(base) { mutableStateOf<Show?>(null) }
+    var error by remember(base) { mutableStateOf<String?>(null) }
     var attempt by remember { mutableStateOf(0) }
-    LaunchedEffect(id, view, attempt) {
+    LaunchedEffect(base, attempt) {
         error = null
         try {
             loaded = app.playlists.loadEpisodes(base)

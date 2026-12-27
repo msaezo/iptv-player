@@ -273,6 +273,7 @@ object I18n {
         "Audio in sync (0 ms)" to "Audio sincronizado (0 ms)",
         "The provider no longer has this file (HTTP 404)." to "El proveedor ya no tiene este archivo (HTTP 404).",
         "Open with" to "Abrir con",
+        "The channel stopped sending." to "El canal ha dejado de emitir.",
         "No other video player installed (try VLC)" to "No hay otro reproductor instalado (prueba VLC)",
     )
 }

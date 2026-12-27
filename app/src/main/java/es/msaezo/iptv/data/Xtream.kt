@@ -260,6 +260,12 @@ class XtreamClient(private val cacheDir: File, private val userAgent: () -> Stri
         return out
     }
 
+    /** Episode lists of series not opened for a week are only taking up storage. */
+    fun trimCache() {
+        val old = System.currentTimeMillis() - 7 * 24 * 3_600_000L
+        cacheDir.listFiles()?.forEach { if (it.lastModified() < old) it.delete() }
+    }
+
     private fun checkLogin(acc: XtreamAccount) {
         val text = Http.getText(acc.api(), userAgent())
         val o = try { JSONObject(text) } catch (e: Exception) {
@@ -325,13 +331,13 @@ class XtreamClient(private val cacheDir: File, private val userAgent: () -> Stri
 
 /** Small HTTP helpers with manual redirect handling (http→https and back). */
 object Http {
-    private fun open(url: String, ua: String): HttpURLConnection {
+    private fun open(url: String, ua: String, readTimeoutMs: Int = 90_000): HttpURLConnection {
         var current = url
         repeat(6) {
             val conn = (URL(current).openConnection() as HttpURLConnection).apply {
                 instanceFollowRedirects = false
                 connectTimeout = 20_000
-                readTimeout = 90_000
+                readTimeout = readTimeoutMs
                 setRequestProperty("User-Agent", ua)
                 setRequestProperty("Accept", "*/*")
             }
@@ -367,14 +373,9 @@ object Http {
         }
     }
 
-    fun getText(url: String, ua: String): String {
-        val conn = open(url, ua)
-        try {
-            return conn.inputStream.bufferedReader().use { it.readText() }
-        } finally {
-            conn.disconnect()
-        }
-    }
+    /** A small answer. Read to the end and closed, so the connection can serve the next request too. */
+    fun getText(url: String, ua: String, readTimeoutMs: Int = 90_000): String =
+        open(url, ua, readTimeoutMs).inputStream.bufferedReader().use { it.readText() }
 
     fun download(url: String, dest: File, ua: String, onProgressMb: (Long) -> Unit) {
         val tmp = File(dest.parentFile, dest.name + ".tmp")

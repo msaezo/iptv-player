@@ -38,6 +38,20 @@ class LiveGuide(entries: List<Entry>) {
     private val byId by lazy { channels.associateBy { it.id } }
     fun channelById(id: String): LiveChannel? = byId[id]
 
+    /**
+     * The favourite channels, in guide order. Favourites are "l:<channel id>"; older ones were
+     * stored per stream ("l:<url>") and still count.
+     */
+    fun favourites(keys: Set<String>): List<LiveChannel> {
+        val ids = HashSet<String>()
+        for (k in keys) {
+            if (!k.startsWith("l:")) continue
+            val x = k.substring(2)
+            (byId[x] ?: byUrl[x])?.let { ids += it.id }
+        }
+        return if (ids.isEmpty()) emptyList() else channels.filter { it.id in ids }
+    }
+
     init {
         // 1. fold qualities of the same channel together
         val merged = LinkedHashMap<String, MutableList<Entry>>()

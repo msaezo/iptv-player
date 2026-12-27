@@ -1,0 +1,5 @@
+HSPLes/msaezo/iptv/IptvApp;->**(**)**
+HSPLes/msaezo/iptv/ui/**;->**(**)**
+HSPLes/msaezo/iptv/data/**;->**(**)**
+HSPLes/msaezo/iptv/player/**;->**(**)**
+Les/msaezo/iptv/**;

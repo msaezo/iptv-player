@@ -82,6 +82,7 @@ import es.msaezo.iptv.data.Category
 import es.msaezo.iptv.data.Entry
 import es.msaezo.iptv.data.Collections
 import es.msaezo.iptv.data.LibraryView
+import es.msaezo.iptv.data.Vod
 import es.msaezo.iptv.data.Movie
 import es.msaezo.iptv.data.ResolvedCollection
 import es.msaezo.iptv.data.Show
@@ -110,7 +111,7 @@ private fun <T> MutableList<Category<T>>.addRow(title: String, items: List<T>, m
 }
 
 /** Rows that organise the catalogue by what it is, not by which pack it came in. */
-fun smartMovieRows(view: LibraryView, collections: List<ResolvedCollection>): List<Category<Movie>> {
+fun smartMovieRows(view: Vod, collections: List<ResolvedCollection>): List<Category<Movie>> {
     val cols = collections.associateBy { it.def.key }
     val rows = ArrayList<Category<Movie>>()
     rows.addRow("Recently added", view.recentMovies)
@@ -130,7 +131,7 @@ fun smartMovieRows(view: LibraryView, collections: List<ResolvedCollection>): Li
     return distinctRows(rows, { it.id })
 }
 
-fun smartShowRows(view: LibraryView, collections: List<ResolvedCollection>): List<Category<Show>> {
+fun smartShowRows(view: Vod, collections: List<ResolvedCollection>): List<Category<Show>> {
     val cols = collections.associateBy { it.def.key }
     val rows = ArrayList<Category<Show>>()
     rows.addRow("Recently updated", view.recentShows)
@@ -153,13 +154,16 @@ fun MoviesScreen(view: LibraryView, nav: Nav, wide: Boolean) {
     val known by IptvApp.instance.meta.known.collectAsState()
     val collections by IptvApp.instance.meta.collections.collectAsState()
     val progress by IptvApp.instance.store.progress.collectAsState()
-    val smart = remember(view, collections) {
-        smartMovieRows(view, collections).ifEmpty { view.movieCategories.filter { it.name != LibraryView.ALL } }
+    val smart = rememberInBackground("movies", view.vod, collections) {
+        smartMovieRows(view.vod, collections).ifEmpty { view.vod.movieCategories.filter { it.name != LibraryView.ALL } }
     }
     val pad = if (wide) 48.dp else 12.dp
     val w = if (wide) 150.dp else 108.dp
     if (view.movies.isEmpty()) {
         CenterMessage("No movies with your current language filter"); return
+    }
+    if (smart == null) {
+        CenterMessage("Preparing…", loading = true); return
     }
     LazyColumn(Modifier.fillMaxSize(), state = nav.movieRows, contentPadding = PaddingValues(top = 8.dp, bottom = 40.dp)) {
         item { ScreenTitle("Movies", "${view.movies.size} titles", pad) }
@@ -180,13 +184,16 @@ fun MoviesScreen(view: LibraryView, nav: Nav, wide: Boolean) {
 fun SeriesScreen(view: LibraryView, nav: Nav, wide: Boolean) {
     val known by IptvApp.instance.meta.known.collectAsState()
     val collections by IptvApp.instance.meta.collections.collectAsState()
-    val smart = remember(view, collections) {
-        smartShowRows(view, collections).ifEmpty { view.showCategories.filter { it.name != LibraryView.ALL } }
+    val smart = rememberInBackground("series", view.vod, collections) {
+        smartShowRows(view.vod, collections).ifEmpty { view.vod.showCategories.filter { it.name != LibraryView.ALL } }
     }
     val pad = if (wide) 48.dp else 12.dp
     val w = if (wide) 150.dp else 108.dp
     if (view.shows.isEmpty()) {
         CenterMessage("No series with your current language filter"); return
+    }
+    if (smart == null) {
+        CenterMessage("Preparing…", loading = true); return
     }
     LazyColumn(Modifier.fillMaxSize(), state = nav.showRows, contentPadding = PaddingValues(top = 8.dp, bottom = 40.dp)) {
         item { ScreenTitle("Series", "${view.shows.size} titles", pad) }
@@ -252,10 +259,10 @@ fun CategoryScreen(route: Route.CategoryRoute, view: LibraryView, nav: Nav, wide
             Text(tr(route.name), style = MaterialTheme.typography.headlineMedium, fontWeight = FontWeight.Bold)
         }
         if (route.series) {
-            val list = view.showCategories.firstOrNull { it.name == route.name }?.items.orEmpty()
+            val list = view.vod.showCategories.firstOrNull { it.name == route.name }?.items.orEmpty()
             items(list, key = { it.id }) { s -> ShowCard(s, known[s.id], null) { nav.open(Route.ShowDetail(s.id)) } }
         } else {
-            val list = view.movieCategories.firstOrNull { it.name == route.name }?.items.orEmpty()
+            val list = view.vod.movieCategories.firstOrNull { it.name == route.name }?.items.orEmpty()
             items(list, key = { it.id }) { m -> MovieCard(m, known[m.id], null, null) { nav.open(Route.MovieDetail(m.id)) } }
         }
     }
@@ -303,7 +310,7 @@ fun LiveScreen(view: LibraryView, nav: Nav, wide: Boolean) {
     val ownLists by store.channelLists.collectAsState()
     val sections = remember(guide, favorites, recent, ownLists) {
         val extra = ArrayList<LiveSection>()
-        val favs = guide.channels.filter { isFavorite(it, favorites) }
+        val favs = guide.favourites(favorites)
         if (favs.isNotEmpty()) extra += LiveSection("★ Favorites", listOf(Category(LiveGuide.ALL, favs)))
         for ((name, ids) in ownLists) {
             val mine = ids.mapNotNull { guide.channelById(it) }
@@ -329,7 +336,7 @@ fun LiveScreen(view: LibraryView, nav: Nav, wide: Boolean) {
         // Channels with something to show (a programme guide, or an announced event) come first.
         val filter = remember(chosen) {
             if (section.name == "Recently watched") chosen
-            else Category(chosen.name, chosen.items.sortedBy { if (it.guideEntry != null || it.announced) 0 else 1 })
+            else Category(chosen.name, chosen.items.partition { it.announced || it.guideEntry != null }.let { (a, b) -> a + b })
         }
         Column(Modifier.fillMaxSize()) {
             if (section.filters.size > 1) {
@@ -482,7 +489,9 @@ fun ChannelRow(
     windowStart: Long = 0L,
 ) {
     // Ask for the programme guide only once the row has stayed on screen for a moment.
-    LaunchedEffect(ch.id) {
+    // Asked again when the programme on screen ends.
+    val over = guide?.now.let { it != null && it.end <= nowMs }
+    LaunchedEffect(ch.id, over) {
         delay(350)
         IptvApp.instance.epg.request(ch)
     }

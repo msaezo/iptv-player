@@ -11,12 +11,32 @@ import es.msaezo.iptv.data.MetaRepository
 import es.msaezo.iptv.data.NetInfo
 import es.msaezo.iptv.data.PlaylistRepository
 import es.msaezo.iptv.data.UserStore
+import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 
 class IptvApp : Application() {
-    val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    /**
+     * Background work of the whole app. Something failing here (the provider answering nonsense,
+     * memory running out while reading a list) is noted down, but doesn't close the app.
+     */
+    val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate + CoroutineExceptionHandler { _, error ->
+        if (error is OutOfMemoryError) dropPictures()
+        noteCrash("Recovered without closing\n", error)
+    })
+
+    private fun dropPictures() {
+        runCatching { coil.Coil.imageLoader(this).memoryCache?.clear() }
+    }
+
+    private fun noteCrash(prefix: String, error: Throwable) {
+        runCatching {
+            val stamp = java.text.SimpleDateFormat("yyyy-MM-dd HH:mm", java.util.Locale.ROOT).format(java.util.Date())
+            crashFile.writeText(stamp + "\n" + prefix + android.util.Log.getStackTraceString(error).take(6000))
+        }
+    }
+
     lateinit var store: UserStore
         private set
     lateinit var playlists: PlaylistRepository
@@ -33,7 +53,7 @@ class IptvApp : Application() {
     /** Android asks for memory back before it would close the app: drop the pictures kept in memory. */
     override fun onTrimMemory(level: Int) {
         super.onTrimMemory(level)
-        if (level >= TRIM_MEMORY_RUNNING_LOW) runCatching { coil.Coil.imageLoader(this).memoryCache?.clear() }
+        if (level >= TRIM_MEMORY_RUNNING_LOW) dropPictures()
     }
 
     override fun onCreate() {
@@ -42,10 +62,7 @@ class IptvApp : Application() {
         // Keep the last crash on disk so it can be read back in Settings and reported.
         val previous = Thread.getDefaultUncaughtExceptionHandler()
         Thread.setDefaultUncaughtExceptionHandler { thread, error ->
-            runCatching {
-                val stamp = java.text.SimpleDateFormat("yyyy-MM-dd HH:mm", java.util.Locale.ROOT).format(java.util.Date())
-                crashFile.writeText(stamp + "\n" + android.util.Log.getStackTraceString(error).take(6000))
-            }
+            noteCrash("", error)
             previous?.uncaughtException(thread, error)
         }
         // A session that was in front when the process vanished (killed for memory, say) leaves no
@@ -61,7 +78,11 @@ class IptvApp : Application() {
         registerActivityLifecycleCallbacks(object : android.app.Application.ActivityLifecycleCallbacks {
             override fun onActivityStarted(a: android.app.Activity) {
                 // Coming to the front: pick up what was watched on another device.
-                if (started++ == 0) { mark(lastNote); scope.launch { sync.sync() } }
+                if (started++ == 0) {
+                    mark(lastNote)
+                    scope.launch { sync.sync() }
+                    playlists.refreshIfStale()
+                }
             }
             override fun onActivityStopped(a: android.app.Activity) {
                 if (--started == 0) { runCatching { sessionFile.writeText("background") }; scope.launch { sync.sync() } }
@@ -72,11 +93,18 @@ class IptvApp : Application() {
             override fun onActivitySaveInstanceState(a: android.app.Activity, b: android.os.Bundle) {}
             override fun onActivityDestroyed(a: android.app.Activity) {}
         })
-        // Pictures are the biggest use of memory: keep fewer of them, in a lighter format.
+        // Pictures are the biggest use of memory: keep fewer of them, in a lighter format. They stay
+        // on disk whatever the provider's server says about caching, so lists fill in at once.
+        val small = (getSystemService(ACTIVITY_SERVICE) as android.app.ActivityManager).isLowRamDevice
+        val pictureBytes = (Runtime.getRuntime().maxMemory() / 8).coerceAtMost((if (small) 24L else 48L) * 1024 * 1024).toInt()
         Coil.setImageLoader(
             ImageLoader.Builder(this)
                 .allowRgb565(true)
-                .memoryCache { MemoryCache.Builder(this).maxSizePercent(0.12).build() }
+                .respectCacheHeaders(false)
+                .diskCache {
+                    coil.disk.DiskCache.Builder().directory(cacheDir.resolve("image_cache")).maxSizeBytes(150L * 1024 * 1024).build()
+                }
+                .memoryCache { MemoryCache.Builder(this).maxSizeBytes(pictureBytes).build() }
                 .build()
         )
         store = UserStore(this)

@@ -228,6 +228,10 @@ private fun Content(nav: Nav, wide: Boolean, state: PlaylistRepository.State) {
         is PlaylistRepository.State.Ready -> {
             val view by app.playlists.view.collectAsState()
             val v = view ?: return CenterMessage("Preparing…", loading = true)
+            LaunchedEffect(v.vod) {
+                forgetOld(v.vod)
+                if (nav.stack.none { it is Route.ItemsRoute }) nav.lists.clear()
+            }
             val route = nav.stack.lastOrNull()
             // Each screen remembers which card had the focus, to hand it back on return.
             CompositionLocalProvider(

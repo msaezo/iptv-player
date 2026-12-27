@@ -189,14 +189,19 @@ object Actions {
         Preview.stop()
         Playback.play(
             context,
-            channels.map { ch ->
-                val best = ch.best
-                Playback.Item(
-                    url = best.url, title = ch.name, subtitle = ch.pack,
-                    userAgent = best.userAgent, referrer = best.referrer,
-                    alternatives = ch.versions.mapIndexed { i, v -> Playback.Alt(ch.labels[i], v.url) },
-                    channelId = ch.id,
-                )
+            // Lists can have thousands of channels and only one is played: each is prepared when asked for.
+            object : AbstractList<Playback.Item>() {
+                override val size get() = channels.size
+                override fun get(index: Int): Playback.Item {
+                    val ch = channels[index]
+                    val best = ch.best
+                    return Playback.Item(
+                        url = best.url, title = ch.name, subtitle = ch.pack,
+                        userAgent = best.userAgent, referrer = best.referrer,
+                        alternatives = ch.versions.mapIndexed { i, v -> Playback.Alt(ch.labels[i], v.url) },
+                        channelId = ch.id,
+                    )
+                }
             },
             index, live = true,
         )
