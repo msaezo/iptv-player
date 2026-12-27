@@ -1,5 +1,9 @@
 package es.msaezo.iptv.ui
 
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import kotlin.math.roundToInt
+import es.msaezo.iptv.data.Vod
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -72,6 +76,39 @@ import es.msaezo.iptv.data.Tags
 import es.msaezo.iptv.data.TmdbItem
 import es.msaezo.iptv.data.titleFor
 
+private class Computed(val keys: List<Any?>, val value: Any?)
+
+/** Last result of each [rememberInBackground]. Only touched from the UI thread. */
+private val computed = HashMap<String, Computed>()
+
+/**
+ * Like `remember(keys)`, for work over the whole catalogue: it runs off the UI thread, and
+ * meanwhile (and when coming back to the screen) the previous result is shown. Null only the
+ * first time. By convention the first key is the [Vod], see [forgetOld].
+ */
+@Composable
+fun <T : Any> rememberInBackground(slot: String, vararg keys: Any?, compute: () -> T): T? {
+    val wanted = keys.toList()
+    var shown by remember(slot) { mutableStateOf(computed[slot]) }
+    LaunchedEffect(slot, wanted) {
+        val have = computed[slot]
+        if (have != null && have.keys == wanted) {
+            shown = have
+        } else {
+            val fresh = Computed(wanted, withContext(Dispatchers.Default) { compute() })
+            computed[slot] = fresh
+            shown = fresh
+        }
+    }
+    @Suppress("UNCHECKED_CAST")
+    return shown?.value as T?
+}
+
+/** Lets go of what was worked out from a catalogue that has been replaced, so its memory is freed. */
+fun forgetOld(vod: Vod) {
+    computed.values.removeAll { it.keys.firstOrNull() !== vod }
+}
+
 /** Per screen: the card that last had the focus, and where each row was scrolled to. */
 class FocusMemory {
     val last = HashMap<String, String>()
@@ -133,6 +170,14 @@ fun Modifier.tvClickable(
         .combinedClickable(onClick = onClick, onLongClick = onMenu)
 }
 
+private val decimalMark = java.text.DecimalFormatSymbols.getInstance().decimalSeparator
+
+/** 7.84 → "7.8". Every card shows one, and String.format is slow enough to notice while scrolling. */
+private fun oneDecimal(v: Double): String {
+    val tenths = (v * 10).roundToInt()
+    return "${tenths / 10}$decimalMark${tenths % 10}"
+}
+
 @Composable
 fun RatingBadge(vote: Double, modifier: Modifier = Modifier) {
     if (vote <= 0.0) return
@@ -144,7 +189,7 @@ fun RatingBadge(vote: Double, modifier: Modifier = Modifier) {
     ) {
         Icon(Icons.Filled.Star, null, tint = Gold, modifier = Modifier.size(12.dp))
         Spacer(Modifier.width(3.dp))
-        Text("%.1f".format(vote), color = Color.White, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+        Text(oneDecimal(vote), color = Color.White, fontSize = 11.sp, fontWeight = FontWeight.Bold)
     }
 }
 

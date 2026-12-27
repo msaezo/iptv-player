@@ -54,6 +54,7 @@ import es.msaezo.iptv.IptvApp
 import es.msaezo.iptv.R
 import es.msaezo.iptv.data.Category
 import es.msaezo.iptv.data.LibraryView
+import es.msaezo.iptv.data.Vod
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.Dispatchers
 import es.msaezo.iptv.data.LiveGuide
@@ -81,7 +82,7 @@ private sealed interface Featured {
 private fun pickFeatured(
     collections: List<ResolvedCollection>,
     known: Map<String, TmdbItem>,
-    view: LibraryView,
+    view: Vod,
     seed: Int,
 ): List<Featured> {
     val candidates = ArrayList<Featured>()
@@ -101,6 +102,37 @@ private fun pickFeatured(
     return (candidates.drop(start) + candidates.take(start)).distinct().take(6)
 }
 
+/** The rows of the home screen that come from the catalogue and TMDB, worked out together. */
+private class HomeRows(
+    val featured: List<Featured> = emptyList(),
+    val movies: List<Category<Movie>> = emptyList(),
+    val shows: List<Category<Show>> = emptyList(),
+    val collections: List<Category<Any>> = emptyList(),
+)
+
+private fun homeRows(vod: Vod, collections: List<ResolvedCollection>, known: Map<String, TmdbItem>, seed: Int): HomeRows {
+    // With TMDB collections on screen only "Recently added" is extra; without them the
+    // genre rows worked out from the catalogue itself fill the page.
+    val movies = if (collections.isEmpty()) smartMovieRows(vod, emptyList()).take(9)
+    else listOf(Category("Recently added", vod.recentMovies)).filter { it.items.size >= 5 }
+    val shows = if (collections.isEmpty()) smartShowRows(vod, emptyList()).take(6)
+    else listOf(Category("Recently updated", vod.recentShows)).filter { it.items.size >= 5 }
+    return HomeRows(
+        featured = pickFeatured(collections, known, vod, seed),
+        movies = movies.ifEmpty { vod.movieCategories.filter { it.name != LibraryView.ALL }.take(6) },
+        shows = shows.ifEmpty { vod.showCategories.filter { it.name != LibraryView.ALL }.take(4) },
+        // Collections often overlap heavily (trending, popular, this year): show each title once.
+        collections = distinctRows(
+            collections.map { c -> Category<Any>(c.def.title, c.movies + c.shows) },
+            { if (it is Movie) "m" + it.id else "s" + (it as Show).id },
+            shown = 30,
+        ),
+    )
+}
+
+/** Same banner for as long as the app is open. */
+private val bannerSeed = (System.currentTimeMillis() / 1000).toInt()
+
 @Composable
 fun HomeScreen(view: LibraryView, nav: Nav, wide: Boolean) {
     val app = IptvApp.instance
@@ -113,7 +145,6 @@ fun HomeScreen(view: LibraryView, nav: Nav, wide: Boolean) {
     val progress by app.store.progress.collectAsState()
     val favorites by app.store.favorites.collectAsState()
     val episodeShow by app.store.episodeShow.collectAsState()
-    val seed = remember { (System.currentTimeMillis() / 1000).toInt() }
 
     val resume = remember(progress, view, episodeShow) {
         val seen = HashSet<String>()
@@ -137,19 +168,9 @@ fun HomeScreen(view: LibraryView, nav: Nav, wide: Boolean) {
             if (k.startsWith("m:")) view.movieById(k.removePrefix("m:")) else view.showById(k.removePrefix("s:"))
         }
     }
-    val featured = remember(collections.size, view, known.isNotEmpty()) { pickFeatured(collections, known, view, seed) }
-    // With TMDB collections on screen only "Recently added" is extra; without them the
-    // genre rows worked out from the catalogue itself fill the page.
-    val movieRows = remember(view, collections.isEmpty()) {
-        val smart = smartMovieRows(view, emptyList())
-        val rows = if (collections.isEmpty()) smart.take(9) else smart.filter { it.name == "Recently added" }
-        rows.ifEmpty { view.movieCategories.filter { it.name != LibraryView.ALL }.take(6) }
-    }
-    val showRows = remember(view, collections.isEmpty()) {
-        val smart = smartShowRows(view, emptyList())
-        val rows = if (collections.isEmpty()) smart.take(6) else smart.filter { it.name == "Recently updated" }
-        rows.ifEmpty { view.showCategories.filter { it.name != LibraryView.ALL }.take(4) }
-    }
+    val rows = rememberInBackground("home", view.vod, collections, known.isNotEmpty()) {
+        homeRows(view.vod, collections, known, bannerSeed)
+    } ?: remember { HomeRows() }
 
     // "Because you watched…": recommendations for the two titles watched most recently.
     val watched = remember(progress, view, episodeShow) {
@@ -182,8 +203,7 @@ fun HomeScreen(view: LibraryView, nav: Nav, wide: Boolean) {
     val liveGuide = if (wantsLive) rememberLiveGuide(view) else null
     val nowNext by app.epg.guide.collectAsState()
     val favChannels = remember(liveGuide, favorites) {
-        liveGuide?.channels.orEmpty()
-            .filter { ch -> "l:${ch.id}" in favorites || ch.versions.any { "l:${it.url}" in favorites } }.take(20)
+        liveGuide?.favourites(favorites).orEmpty().take(20)
     }
     val recentChannels = remember(liveGuide, recentLive) {
         val g = liveGuide ?: return@remember emptyList()
@@ -199,30 +219,24 @@ fun HomeScreen(view: LibraryView, nav: Nav, wide: Boolean) {
             followedByName(g, follow)
         }
     }
-    val followed = remember(followedByName, nowNext, follow, liveGuide) {
-        val g = liveGuide ?: return@remember emptyList()
-        val merged = LinkedHashMap<String, Pair<LiveChannel, String>>()
-        for (hit in followedByName) merged[hit.first.id] = hit
-        for (hit in followedInGuide(g, follow, nowNext)) merged[hit.first.id] = hit
-        // Spanish channels first; at most a row's worth.
-        merged.values.sortedBy { if (it.first.region == "ES") 0 else 1 }.take(20)
+    val followed by produceState(emptyList<Pair<LiveChannel, String>>(), followedByName, nowNext, follow, liveGuide) {
+        val g = liveGuide
+        value = if (g == null) emptyList() else withContext(Dispatchers.Default) {
+            val merged = LinkedHashMap<String, Pair<LiveChannel, String>>()
+            for (hit in followedByName) merged[hit.first.id] = hit
+            for (hit in followedInGuide(g, follow, nowNext)) merged[hit.first.id] = hit
+            // Spanish channels first; at most a row's worth.
+            merged.values.sortedBy { if (it.first.region == "ES") 0 else 1 }.take(20)
+        }
     }
     LaunchedEffect(liveGuide, follow) {
         // Ask for the guide of the main Spanish sports channels, where those names show up.
         val g = liveGuide ?: return@LaunchedEffect
         if (follow.isEmpty()) return@LaunchedEffect
+        delay(1500) // let the screen itself appear first
         g.channels.asSequence()
             .filter { it.region == "ES" && it.topic == LiveGuide.SPORTS && it.guideEntry != null }
             .take(40).forEach { app.epg.request(it) }
-    }
-
-    // Collections often overlap heavily (trending, popular, this year): show each title once.
-    val collectionRows = remember(collections) {
-        distinctRows(
-            collections.map { c -> Category<Any>(c.def.title, c.movies + c.shows) },
-            { if (it is Movie) "m" + it.id else "s" + (it as Show).id },
-            shown = 30,
-        )
     }
 
     val menu = LocalTitleMenu.current
@@ -231,7 +245,7 @@ fun HomeScreen(view: LibraryView, nav: Nav, wide: Boolean) {
     val portW = if (wide) 140.dp else 106.dp
 
     LazyColumn(Modifier.fillMaxSize(), state = nav.homeList, contentPadding = PaddingValues(bottom = 48.dp)) {
-        item { Hero(featured, known, wide, nav) }
+        item { Hero(rows.featured, known, wide, nav) }
 
         if (resume.isNotEmpty()) item {
             PosterRow("Continue watching", resume, pad) { r ->
@@ -304,7 +318,7 @@ fun HomeScreen(view: LibraryView, nav: Nav, wide: Boolean) {
             }
         }
 
-        items(collectionRows, key = { "col:" + it.name }) { row ->
+        items(rows.collections, key = { "col:" + it.name }) { row ->
             PosterRow(row.name, row.items.take(30), pad) { x ->
                 when (x) {
                     is Movie -> LandscapeCard(
@@ -330,7 +344,7 @@ fun HomeScreen(view: LibraryView, nav: Nav, wide: Boolean) {
             }
         }
 
-        items(movieRows, key = { "hm:" + it.name }) { cat ->
+        items(rows.movies, key = { "hm:" + it.name }) { cat ->
             PosterRow(
                 cat.name, cat.items.take(20), pad,
                 onSeeAll = if (cat.items.size > 20) ({ nav.openList(cat.name, cat.items) }) else null, seeAllWidth = portW,
@@ -338,7 +352,7 @@ fun HomeScreen(view: LibraryView, nav: Nav, wide: Boolean) {
                 MovieCard(m, known[m.id], null, portW) { nav.open(Route.MovieDetail(m.id)) }
             }
         }
-        items(showRows, key = { "hs:" + it.name }) { cat ->
+        items(rows.shows, key = { "hs:" + it.name }) { cat ->
             PosterRow(
                 if (cat.name.startsWith("Recently")) "${cat.name} series" else "${cat.name} · Series", cat.items.take(20), pad,
                 onSeeAll = if (cat.items.size > 20) ({ nav.openList(cat.name + " series", cat.items) }) else null, seeAllWidth = portW,

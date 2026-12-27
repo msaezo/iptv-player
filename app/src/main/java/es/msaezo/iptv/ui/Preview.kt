@@ -14,12 +14,14 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.media3.common.C
 import androidx.media3.common.MediaItem
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.DefaultDataSource
 import androidx.media3.datasource.DefaultHttpDataSource
+import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.ui.PlayerView
@@ -75,10 +77,18 @@ fun PreviewVideo(url: String, userAgent: String?, referrer: String?, modifier: M
             .setConnectTimeoutMs(12_000)
             .setReadTimeoutMs(20_000)
         if (referrer != null) http.setDefaultRequestProperties(mapOf("Referer" to referrer))
+        // A few seconds of picture are plenty here; left alone the player would load up to 130 MB.
+        val loadControl = DefaultLoadControl.Builder()
+            .setBufferDurationsMs(8_000, 12_000, 1_000, 2_000)
+            .setTargetBufferBytes(12 * 1024 * 1024)
+            .build()
         val p = ExoPlayer.Builder(context)
+            .setLoadControl(loadControl)
             .setMediaSourceFactory(DefaultMediaSourceFactory(DefaultDataSource.Factory(context, http)))
             .build()
         p.volume = 0f
+        p.trackSelectionParameters = p.trackSelectionParameters.buildUpon()
+            .setTrackTypeDisabled(C.TRACK_TYPE_AUDIO, true).setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true).build()
         p.addListener(object : Player.Listener {
             override fun onRenderedFirstFrame() {
                 ready = true

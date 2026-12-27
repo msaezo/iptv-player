@@ -118,11 +118,13 @@ class PlayerActivity : ComponentActivity() {
     /** Which quality of the current live channel is playing (index into its alternatives). */
     private var liveAlt = 0
     private var errorDialog: AlertDialog? = null
+    /** The stream was let go because the app went to the background; it is opened again on return. */
+    private var suspended = false
 
     private val hideOverlay = Runnable { infoText.visibility = View.GONE }
     private val saveTicker = object : Runnable {
         override fun run() {
-            saveProgress()
+            saveProgress(toDisk = false)
             handler.postDelayed(this, 10_000)
         }
     }
@@ -166,12 +168,16 @@ class PlayerActivity : ComponentActivity() {
         val vodAhead = if (live) 0 else store.vodBuffer.value * 1000
         // The player shares memory with the whole catalogue, so what it keeps loaded is capped
         // (64 MB is about 50 s of a 10 Mbit/s channel); left alone it may take over 130 MB.
-        val heap = Runtime.getRuntime().maxMemory()
+        val rt = Runtime.getRuntime()
+        val heap = rt.maxMemory()
+        val free = heap - (rt.totalMemory() - rt.freeMemory())
         val loadControl = DefaultLoadControl.Builder().apply {
-            setTargetBufferBytes((heap / 6).coerceAtMost(64L * 1024 * 1024).toInt())
+            setTargetBufferBytes(minOf(heap / 6, free / 2, 64L * 1024 * 1024).coerceAtLeast(MIN_BUFFER_BYTES).toInt())
+            // Channels start with one second loaded instead of two and a half: quicker zapping.
+            if (live && ahead == 0) setBufferDurationsMs(50_000, 50_000, 1_000, 2_500)
             if (ahead > 0) setBufferDurationsMs(maxOf(60_000, ahead * 2), maxOf(90_000, ahead * 3), ahead, ahead)
             if (vodAhead > 0) {
-                val cap = (heap / 4).coerceAtMost(160L * 1024 * 1024).toInt()
+                val cap = minOf(heap / 4, free / 2, 160L * 1024 * 1024).coerceAtLeast(MIN_BUFFER_BYTES).toInt()
                 setBufferDurationsMs(vodAhead, vodAhead, 2_500, 5_000)
                 setTargetBufferBytes(cap)
                 setPrioritizeTimeOverSizeThresholds(false)
@@ -319,7 +325,7 @@ class PlayerActivity : ComponentActivity() {
             }
 
             override fun onTracksChanged(tracks: Tracks) {
-                if (live || !userPickedTracks) return
+                if (live || !userPickedTracks || tracks.isEmpty) return // empty: only stopped
                 val key = Playback.queue.getOrNull(Playback.index)?.memoryKey ?: return
                 fun selected(type: Int): String? {
                     for (g in tracks.groups) {
@@ -357,19 +363,28 @@ class PlayerActivity : ComponentActivity() {
             }
 
             override fun onPlaybackStateChanged(state: Int) {
-                if (state == Player.STATE_READY) liveRetries = 0
-                if (state == Player.STATE_ENDED && !live) {
-                    val d = player.duration
-                    if (d > 0) store.saveProgress(currentUrl(), d, d)
-                    finish()
+                handler.removeCallbacks(steady)
+                handler.removeCallbacks(stalled)
+                when (state) {
+                    Player.STATE_READY -> handler.postDelayed(steady, STEADY_MS)
+                    Player.STATE_BUFFERING -> if (live) handler.postDelayed(stalled, STALL_MS + ahead * 2L)
+                    Player.STATE_ENDED -> if (live) {
+                        // A channel has no end: the server closed the connection.
+                        if (!recoverLive()) showError("The channel stopped sending.")
+                    } else {
+                        val d = player.duration
+                        if (d > 0) store.saveProgress(currentUrl(), d, d)
+                        finish()
+                    }
                 }
             }
 
             override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
                 if (!live) {
                     introStartMark = -1
+                    val item = Playback.queue.getOrNull(player.currentMediaItemIndex) ?: return
                     Playback.moveTo(player.currentMediaItemIndex)
-                    showOverlay(Playback.queue[player.currentMediaItemIndex].let { it.subtitle ?: it.title })
+                    showOverlay(item.subtitle ?: item.title)
                 }
             }
         })
@@ -416,7 +431,7 @@ class PlayerActivity : ComponentActivity() {
         Playback.moveTo(i)
         liveAlt = 0
         store.addRecentLive(q[i].url)
-        handler.removeCallbacks(startLiveRunnable)
+        clearPending()
         if (immediate) {
             startLive()
         } else {
@@ -427,15 +442,62 @@ class PlayerActivity : ComponentActivity() {
         }
     }
 
-    /** (Re)starts the current live channel in the quality chosen by [liveAlt]. */
-    private fun startLive() {
-        val item = Playback.queue[Playback.index]
-        val alts = item.alternatives
-        val alt = alts.getOrNull(liveAlt)
-        liveRetries = 0
+    /** Forgets every restart waiting to happen: they belong to the channel being left. */
+    private fun clearPending() {
+        for (r in listOf(startLiveRunnable, retry, stalled, steady)) handler.removeCallbacks(r)
+    }
+
+    /** It has been playing well for a while, so the next cut starts counting tries from zero. */
+    private val steady = Runnable { liveRetries = 0 }
+
+    /** A live channel that says nothing for this long is not coming back by itself. */
+    private val stalled = Runnable {
+        if (live && player.playbackState == Player.STATE_BUFFERING && player.playWhenReady) {
+            player.stop()
+            if (!recoverLive()) showError("The channel stopped sending.")
+        }
+    }
+
+    private val retry = Runnable {
+        if (live) openLive() else { player.prepare(); player.playWhenReady = true }
+    }
+
+    /** Opens the current channel, in the quality chosen by [liveAlt], from a clean connection. */
+    private fun openLive() {
+        val item = Playback.queue.getOrNull(Playback.index) ?: return
+        val alt = item.alternatives.getOrNull(liveAlt)
         player.setMediaItem(toMediaItem(if (alt != null) item.copy(url = alt.url) else item))
         player.prepare()
         player.playWhenReady = true
+    }
+
+    /**
+     * A live channel was cut: tries again three times, a little later each time, and then in the
+     * next quality. False when there is nothing left to try.
+     */
+    private fun recoverLive(): Boolean {
+        clearPending()
+        if (liveRetries >= 3) {
+            val alts = Playback.queue.getOrNull(Playback.index)?.alternatives.orEmpty()
+            if (liveAlt + 1 >= alts.size) return false
+            liveAlt++
+            startLive()
+            return true
+        }
+        liveRetries++
+        showOverlay("Reconnecting… ($liveRetries/3)")
+        handler.postDelayed(retry, 2000L * liveRetries)
+        return true
+    }
+
+    /** (Re)starts the current live channel in the quality chosen by [liveAlt]. */
+    private fun startLive() {
+        clearPending()
+        val item = Playback.queue.getOrNull(Playback.index) ?: return
+        val alts = item.alternatives
+        val alt = alts.getOrNull(liveAlt)
+        liveRetries = 0
+        openLive()
         val quality = if (alts.size > 1 && alt != null) "   ·   ${alt.label}   ◀ ▶" else ""
         showOverlay("${Playback.index + 1}  ${item.title}$quality")
     }
@@ -469,19 +531,13 @@ class PlayerActivity : ComponentActivity() {
         // Network hiccups and provider refusals (odd HTTP codes such as 458) are often gone a
         // moment later, typically once the provider has noticed the previous stream closed.
         // A live channel that won't start in this quality may still work in another one.
-        if (live && liveRetries >= 3) {
-            val alts = Playback.queue[Playback.index].alternatives
-            if (liveAlt + 1 < alts.size) {
-                liveAlt++
-                startLive()
-                return
-            }
-        }
+        if (live && recoverLive()) return
         val network = error.errorCode in 2000..2999
-        if ((live || network) && liveRetries < 3) {
+        if (!live && network && liveRetries < 3) {
+            clearPending()
             liveRetries++
-            showOverlay(if (live) "Reconnecting… ($liveRetries/3)" else "Trying again… ($liveRetries/3)")
-            handler.postDelayed({ player.prepare(); player.playWhenReady = true }, 2000L * liveRetries)
+            showOverlay("Trying again… ($liveRetries/3)")
+            handler.postDelayed(retry, 2000L * liveRetries)
             return
         }
         val http = (error.cause as? HttpDataSource.InvalidResponseCodeException)?.responseCode
@@ -494,11 +550,16 @@ class PlayerActivity : ComponentActivity() {
             http != null -> "The provider answered HTTP $http."
             else -> "${error.errorCodeName}\n${error.cause?.message ?: error.message ?: ""}".trim()
         }
+        showError(message)
+    }
+
+    private fun showError(message: String) {
+        if (isFinishing || isDestroyed) return
         errorDialog?.dismiss()
         errorDialog = AlertDialog.Builder(this, android.R.style.Theme_Material_Dialog_Alert)
             .setTitle(tr("Can't play this stream"))
             .setMessage(tr(message))
-            .setPositiveButton(tr("Retry")) { _, _ -> liveRetries = 0; player.prepare(); player.playWhenReady = true }
+            .setPositiveButton(tr("Retry")) { _, _ -> liveRetries = 0; retry.run() }
             .setNeutralButton(tr("Open in other player")) { _, _ -> openExternal() }
             .setNegativeButton(tr("Close")) { _, _ -> finish() }
             .show()
@@ -688,6 +749,8 @@ class PlayerActivity : ComponentActivity() {
     private var centerHandled = false
 
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        // Android can bring this screen back on its own, with nothing to play: it is already closing.
+        if (!::playerView.isInitialized) return super.dispatchKeyEvent(event)
         // OK / centre: pause, and again to resume, without going through the on-screen controls.
         val isCenter = event.keyCode == KeyEvent.KEYCODE_DPAD_CENTER || event.keyCode == KeyEvent.KEYCODE_ENTER ||
             event.keyCode == KeyEvent.KEYCODE_NUMPAD_ENTER
@@ -743,16 +806,22 @@ class PlayerActivity : ComponentActivity() {
         return playerView.dispatchKeyEvent(event) || super.dispatchKeyEvent(event)
     }
 
-    private fun saveProgress() {
+    private fun saveProgress(toDisk: Boolean = true) {
         if (live || !::player.isInitialized) return
         val d = player.duration
         val p = player.currentPosition
-        if (d != C.TIME_UNSET && d > 0 && p > 0) store.saveProgress(currentUrl(), p, d)
+        if (d != C.TIME_UNSET && d > 0 && p > 0) store.saveProgress(currentUrl(), p, d, toDisk)
     }
 
     override fun onStart() {
         super.onStart()
         if (::player.isInitialized) {
+            IptvApp.instance.playlists.playing.value = true
+            if (suspended) {
+                suspended = false
+                errorDialog?.dismiss()
+                if (live) startLive() else player.prepare()
+            }
             player.playWhenReady = true
             handler.post(saveTicker)
             handler.post(hintTicker)
@@ -765,7 +834,12 @@ class PlayerActivity : ComponentActivity() {
         handler.removeCallbacks(hintTicker)
         if (::player.isInitialized) {
             saveProgress()
+            IptvApp.instance.playlists.playing.value = false
             player.playWhenReady = false
+            // Out of sight, the stream would still hold tens of MB and the provider's only connection.
+            clearPending()
+            player.stop()
+            suspended = true
             // Hand the new position to the other devices.
             if (!live) IptvApp.instance.let { a -> a.scope.launch { a.sync.sync() } }
         }
@@ -797,6 +871,9 @@ class PlayerActivity : ComponentActivity() {
         /** Size of one jump back / forward. */
         const val JUMP_MS = 60_000L
         private const val ZAP_DELAY_MS = 600L
+        private const val STALL_MS = 20_000L
+        private const val STEADY_MS = 10_000L
+        private const val MIN_BUFFER_BYTES = 16L * 1024 * 1024
 
         fun formatTime(ms: Long): String {
             val s = ms / 1000

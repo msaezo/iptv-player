@@ -36,7 +36,16 @@ class Library private constructor(
     fun withLive(newLive: List<Entry>): Library =
         Library(newLive, movies, shows, languageCounts, totalCount - live.size + newLive.size, epgUrl)
 
-    fun view(filter: LibraryFilter): LibraryView = LibraryView(this, filter)
+    /**
+     * What to show with [filter]. When only the channels changed since [previous], its films and
+     * series (and everything worked out from them) are kept as they are.
+     */
+    fun view(filter: LibraryFilter, previous: LibraryView? = null): LibraryView {
+        val same = previous?.vod?.takeIf {
+            it.languages == filter.languages && previous.library.movies === movies && previous.library.shows === shows
+        }
+        return LibraryView(this, filter, same ?: Vod(movies, shows, filter.languages))
+    }
 
     companion object {
         operator fun invoke(
@@ -57,8 +66,12 @@ class Library private constructor(
             )
         }
         private val marks = Regex("\\p{Mn}+")
-        fun normalize(s: String): String =
-            Normalizer.normalize(s, Normalizer.Form.NFD).replace(marks, "").lowercase()
+        fun normalize(s: String): String {
+            for (c in s) if (c.code >= 128) {
+                return Normalizer.normalize(s, Normalizer.Form.NFD).replace(marks, "").lowercase()
+            }
+            return s.lowercase()
+        }
 
         fun <T> groupInOrder(items: List<T>, key: (T) -> String): List<Category<T>> {
             val map = LinkedHashMap<String, MutableList<T>>()
@@ -165,24 +178,14 @@ class Library private constructor(
     }
 }
 
-/** A filtered, sorted view of a [Library] ready for the UI. */
-class LibraryView(val library: Library, val filter: LibraryFilter) {
+/**
+ * The films and series shown with a set of languages, and everything worked out from them.
+ * Kept apart from the channels so that the hourly channel refresh doesn't redo any of it.
+ */
+class Vod(allMovies: List<Movie>, allShows: List<Show>, val languages: Set<String>) {
 
-    val liveCategories: List<Category<Entry>> = run {
-        val cats = Library.groupInOrder(library.live) { it.group }
-        val order = filter.liveRegionOrder
-        cats.withIndex().sortedWith(compareBy({
-            val r = Tags.regionOfLiveGroup(it.value.name)
-            val idx = if (r == null) -1 else order.indexOf(r)
-            if (idx < 0) order.size else idx
-        }, { it.index })).map { it.value }
-    }
-
-    /** Live channels in display order (used for zapping). */
-    val live: List<Entry> = liveCategories.flatMap { it.items }
-
-    val movies: List<Movie> = library.movies.mapNotNull { m ->
-        val vs = m.versions.filter { it.language in filter.languages }
+    val movies: List<Movie> = allMovies.mapNotNull { m ->
+        val vs = m.versions.filter { it.language in languages }
         when {
             vs.isEmpty() -> null
             vs.size == m.versions.size -> m
@@ -190,9 +193,9 @@ class LibraryView(val library: Library, val filter: LibraryFilter) {
         }
     }
 
-    val shows: List<Show> = library.shows.mapNotNull { s ->
+    val shows: List<Show> = allShows.mapNotNull { s ->
         if (s.sources.isNotEmpty()) {
-            val src = s.sources.filter { it.language in filter.languages }
+            val src = s.sources.filter { it.language in languages }
             return@mapNotNull when {
                 src.isEmpty() -> null
                 src.size == s.sources.size -> s
@@ -200,7 +203,7 @@ class LibraryView(val library: Library, val filter: LibraryFilter) {
             }
         }
         val eps = s.episodes.mapNotNull { ep ->
-            val vs = ep.versions.filter { it.language in filter.languages }
+            val vs = ep.versions.filter { it.language in languages }
             when {
                 vs.isEmpty() -> null
                 vs.size == ep.versions.size -> ep
@@ -211,14 +214,12 @@ class LibraryView(val library: Library, val filter: LibraryFilter) {
             eps.zip(s.episodes).all { it.first === it.second }) s else s.copy(episodes = eps)
     }
 
-    val movieCategories: List<Category<Movie>> = categoriesOf(movies) { it.versions.map { v -> v.group } }
-    val showCategories: List<Category<Show>> =
+    val movieCategories: List<Category<Movie>> by lazy { categoriesOf(movies) { it.versions.map { v -> v.group } } }
+    val showCategories: List<Category<Show>> by lazy {
         categoriesOf(shows) { s -> s.episodes.flatMap { ep -> ep.versions.map { it.group } } + s.sources.map { it.group } }
+    }
 
-    /** Live TV by sport / country / events, built the first time Live TV is opened. */
-    val liveGuide: LiveGuide by lazy { LiveGuide(library.live) }
-
-    // --- smart rows (worked out the first time a screen asks for them) -------------------
+    // --- smart rows (worked out the first time a screen asks for them, off the UI thread) --
 
     val movieGenres: List<Category<Movie>> by lazy {
         byGenre(movies) { m -> m.versions.map { it.group } }
@@ -226,23 +227,32 @@ class LibraryView(val library: Library, val filter: LibraryFilter) {
     val showGenres: List<Category<Show>> by lazy {
         byGenre(shows) { s -> s.sources.map { it.group } + s.episodes.flatMap { ep -> ep.versions.map { it.group } } }
     }
-    val recentMovies: List<Movie> by lazy {
-        movies.filter { it.added > 0 }.sortedByDescending { it.added }.take(60)
-    }
-    val recentShows: List<Show> by lazy {
-        shows.filter { it.added > 0 }.sortedByDescending { it.added }.take(60)
-    }
+    val recentMovies: List<Movie> by lazy { top(movies, 60) { m -> m.added.takeIf { it > 0 }?.toDouble() } }
+    val recentShows: List<Show> by lazy { top(shows, 60) { s -> s.added.takeIf { it > 0 }?.toDouble() } }
     val thisYear: Int = java.util.Calendar.getInstance().get(java.util.Calendar.YEAR)
-    val newMovies: List<Movie> by lazy {
-        movies.filter { it.year == thisYear }.sortedByDescending { it.rating ?: 0.0 }.take(60)
-    }
+    val newMovies: List<Movie> by lazy { top(movies, 60) { m -> if (m.year == thisYear) m.rating ?: 0.0 else null } }
     val topRatedMovies: List<Movie> by lazy {
-        movies.filter { val r = it.rating; r != null && r >= 7.0 && r <= 9.4 && it.poster != null }
-            .sortedByDescending { it.rating }.take(60)
+        top(movies, 60) { m -> m.rating?.takeIf { it in 7.0..9.4 && m.poster != null } }
     }
     val topRatedShows: List<Show> by lazy {
-        shows.filter { val r = it.rating; r != null && r >= 7.0 && r <= 9.4 && it.poster != null }
-            .sortedByDescending { it.rating }.take(60)
+        top(shows, 60) { s -> s.rating?.takeIf { it in 7.0..9.4 && s.poster != null } }
+    }
+
+    /** The [n] items with the highest [score] (null = leave out), without sorting the whole list. */
+    private fun <T> top(items: List<T>, n: Int, score: (T) -> Double?): List<T> {
+        class Hit(val item: T, val score: Double, val index: Int)
+        val worstFirst = Comparator<Hit> { a, b ->
+            val c = a.score.compareTo(b.score)
+            if (c != 0) c else b.index.compareTo(a.index)
+        }
+        val heap = java.util.PriorityQueue(n + 1, worstFirst)
+        for (i in items.indices) {
+            val s = score(items[i]) ?: continue
+            if (heap.size == n && s <= heap.peek()!!.score) continue
+            heap.add(Hit(items[i], s, i))
+            if (heap.size > n) heap.poll()
+        }
+        return heap.sortedWith(worstFirst.reversed()).map { it.item }
     }
 
     private fun <T> byGenre(items: List<T>, groups: (T) -> List<String>): List<Category<T>> {
@@ -260,20 +270,45 @@ class LibraryView(val library: Library, val filter: LibraryFilter) {
         return Tags.genreOrder.mapNotNull { g -> map[g]?.let { Category<T>(g, it) } }
     }
 
-    // Only needed for "Continue watching": built the first time it is asked for.
-    private val movieByUrl by lazy {
-        HashMap<String, Movie>().apply { for (m in movies) for (v in m.versions) put(v.url, m) }
+    // --- lookups ------------------------------------------------------------------------
+
+    private val movieIds by lazy { HashIndex(movies, movies.size, { m, k -> m.id == k }) { m, add -> add(m.id) } }
+    private val showIds by lazy { HashIndex(shows, shows.size, { s, k -> s.id == k }) { s, add -> add(s.id) } }
+    private val movieKeys by lazy {
+        HashIndex(movies, movies.size, { m, k -> keyLength(m) == k.length && m.id.startsWith(k) }) { m, add ->
+            add(m.id.substring(0, keyLength(m)))
+        }
     }
-    private val showByUrl by lazy {
-        HashMap<String, Show>().apply { for (s in shows) for (ep in s.episodes) for (v in ep.versions) put(v.url, s) }
+    private val showKeys by lazy {
+        HashIndex(shows, shows.size, { s, k -> s.id.removePrefix("x:") == k }) { s, add -> add(s.id.removePrefix("x:")) }
+    }
+    private val movieUrls by lazy {
+        HashIndex(movies, movies.sumOf { it.versions.size }, { m, k -> m.versions.any { it.url == k } }) { m, add ->
+            for (v in m.versions) add(v.url)
+        }
+    }
+    private val showUrls by lazy {
+        HashIndex(shows, shows.sumOf { s -> s.episodes.sumOf { it.versions.size } },
+            { s, k -> s.episodes.any { ep -> ep.versions.any { it.url == k } } }) { s, add ->
+            for (ep in s.episodes) for (v in ep.versions) add(v.url)
+        }
     }
 
-    fun movieFor(url: String): Movie? = movieByUrl[url]
-    fun showFor(url: String): Show? = showByUrl[url]
-    fun movieById(id: String): Movie? = movies.firstOrNull { it.id == id }
-    fun showById(id: String): Show? = shows.firstOrNull { it.id == id }
+    /** A movie's id is "key|year": where the key ends. */
+    private fun keyLength(m: Movie): Int = m.id.lastIndexOf('|').let { if (it < 0) m.id.length else it }
 
-    val isEmpty: Boolean get() = live.isEmpty() && movies.isEmpty() && shows.isEmpty()
+    /** Builds the lookups the home screen needs at once, so the first frame doesn't wait for them. */
+    fun warm() {
+        movieIds; showIds; movieUrls; showUrls
+    }
+
+    fun movieFor(url: String): Movie? = movieUrls.first(url)
+    fun showFor(url: String): Show? = showUrls.first(url)
+    fun movieById(id: String): Movie? = movieIds.first(id)
+    fun showById(id: String): Show? = showIds.first(id)
+    /** Films whose merge key (see [Tags.mergeKey]) is [key]: usually one, more for remakes. */
+    fun moviesByKey(key: String): List<Movie> = movieKeys.all(key)
+    fun showByKey(key: String): Show? = showKeys.first(key)
 
     private fun <T> categoriesOf(items: List<T>, groups: (T) -> List<String>): List<Category<T>> {
         val map = LinkedHashMap<String, MutableList<T>>()
@@ -281,14 +316,69 @@ class LibraryView(val library: Library, val filter: LibraryFilter) {
             for (g in groups(item).distinct()) map.getOrPut(g) { ArrayList() }.add(item)
         }
         val cats = map.map { Category<T>(it.key, it.value) }
-        return if (cats.size > 1) listOf(Category(ALL, items)) + cats else cats
+        return if (cats.size > 1) listOf(Category(LibraryView.ALL, items)) + cats else cats
     }
+
+    // --- search -------------------------------------------------------------------------
+
+    fun searchMovies(terms: List<String>, limit: Int): List<Movie> = find(movies, terms, limit) { it.id }
+    fun searchShows(terms: List<String>, limit: Int): List<Show> = find(shows, terms, limit) { it.id.removePrefix("x:") }
+
+    /**
+     * Ids already hold the title in lower case without accents, so nothing extra is kept in
+     * memory. Titles that start with the search come first, then those with a word that does.
+     */
+    private fun <T> find(items: List<T>, terms: List<String>, limit: Int, key: (T) -> String): List<T> {
+        val phrase = terms.joinToString(" ")
+        val word = " $phrase"
+        val starts = ArrayList<T>(); val words = ArrayList<T>(); val rest = ArrayList<T>()
+        for (item in items) {
+            val k = key(item)
+            if (!terms.all { k.contains(it) }) continue
+            val bucket = if (k.startsWith(phrase)) starts else if (k.contains(word)) words else rest
+            if (bucket.size < limit) bucket += item
+            if (starts.size >= limit) break
+        }
+        return (starts + words + rest).take(limit)
+    }
+}
+
+/** A filtered, sorted view of a [Library] ready for the UI. */
+class LibraryView(
+    val library: Library,
+    val filter: LibraryFilter,
+    val vod: Vod = Vod(library.movies, library.shows, filter.languages),
+) {
+
+    val liveCategories: List<Category<Entry>> = run {
+        val cats = Library.groupInOrder(library.live) { it.group }
+        val order = filter.liveRegionOrder
+        cats.withIndex().sortedWith(compareBy({
+            val r = Tags.regionOfLiveGroup(it.value.name)
+            val idx = if (r == null) -1 else order.indexOf(r)
+            if (idx < 0) order.size else idx
+        }, { it.index })).map { it.value }
+    }
+
+    /** Live channels in display order (used for zapping). */
+    val live: List<Entry> = liveCategories.flatMap { it.items }
+
+    val movies: List<Movie> get() = vod.movies
+    val shows: List<Show> get() = vod.shows
+
+    /** Live TV by sport / country / events, built the first time Live TV is opened. */
+    val liveGuide: LiveGuide by lazy { LiveGuide(library.live) }
+
+    fun movieFor(url: String): Movie? = vod.movieFor(url)
+    fun showFor(url: String): Show? = vod.showFor(url)
+    fun movieById(id: String): Movie? = vod.movieById(id)
+    fun showById(id: String): Show? = vod.showById(id)
+
+    val isEmpty: Boolean get() = live.isEmpty() && movies.isEmpty() && shows.isEmpty()
 
     // --- search -----------------------------------------------------------------------
 
     private val liveKeys by lazy { live.map { Library.normalize(it.title) } }
-    private val movieKeys by lazy { movies.map { Library.normalize(it.title) } }
-    private val showKeys by lazy { shows.map { Library.normalize(it.name) } }
 
     data class SearchResults(val live: List<Entry>, val movies: List<Movie>, val shows: List<Show>) {
         val isEmpty get() = live.isEmpty() && movies.isEmpty() && shows.isEmpty()
@@ -297,21 +387,16 @@ class LibraryView(val library: Library, val filter: LibraryFilter) {
     fun search(query: String, limit: Int = 60): SearchResults {
         val q = Library.normalize(query).trim()
         if (q.length < 2) return SearchResults(emptyList(), emptyList(), emptyList())
-        val terms = q.split(' ').filter { it.isNotBlank() }
-        val m: (String) -> Boolean = { key -> terms.all { key.contains(it) } }
-        return SearchResults(pick(live, liveKeys, limit, m), pick(movies, movieKeys, limit, m),
-            pick(shows, showKeys, limit, m))
-    }
-
-    private fun <T> pick(items: List<T>, keys: List<String>, limit: Int, m: (String) -> Boolean): List<T> {
-        val out = ArrayList<T>()
-        for (i in items.indices) {
-            if (m(keys[i])) {
-                out += items[i]
-                if (out.size >= limit) break
+        val words = q.split(' ').filter { it.isNotBlank() }
+        val channels = ArrayList<Entry>()
+        for (i in live.indices) {
+            if (words.all { liveKeys[i].contains(it) }) {
+                channels += live[i]
+                if (channels.size >= limit) break
             }
         }
-        return out
+        val terms = Tags.searchTerms(query).ifEmpty { words }
+        return SearchResults(channels, vod.searchMovies(terms, limit), vod.searchShows(terms, limit))
     }
 
     companion object {

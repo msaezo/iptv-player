@@ -18,6 +18,21 @@ class UserStore(context: Context) {
 
     private val prefs = context.getSharedPreferences("iptv", Context.MODE_PRIVATE)
 
+    /**
+     * Everything is one settings file, rewritten whole on every change, and it can hold thousands
+     * of positions. All writing happens on this one thread, in order: the usual apply() makes
+     * Android hold up the screen on leaving the player until the file is on disk.
+     */
+    private val writer = java.util.concurrent.Executors.newSingleThreadExecutor { r ->
+        Thread(r, "settings").apply { isDaemon = true }
+    }
+
+    private fun android.content.SharedPreferences.Editor.save() = writer.execute { commit() }
+
+    /** Saves a big value: [json] is only built on the writer thread. */
+    private fun saveJson(key: String, json: () -> String) =
+        writer.execute { prefs.edit().putString(key, json()).commit() }
+
     private val _playlistUrl = MutableStateFlow(prefs.getString("playlistUrl", "") ?: "")
     val playlistUrl: StateFlow<String> = _playlistUrl.asStateFlow()
 
@@ -40,7 +55,7 @@ class UserStore(context: Context) {
     val preview: StateFlow<Boolean> = _preview.asStateFlow()
 
     fun setPreview(on: Boolean) {
-        _preview.value = on; prefs.edit().putBoolean("preview", on).apply()
+        _preview.value = on; prefs.edit().putBoolean("preview", on).save()
     }
 
     private val _audioOffset = MutableStateFlow(prefs.getInt("audioOffsetMs", 0))
@@ -49,7 +64,7 @@ class UserStore(context: Context) {
 
     fun setAudioOffset(ms: Int) {
         val v = ms.coerceIn(-AUDIO_OFFSET_MAX, AUDIO_OFFSET_MAX)
-        _audioOffset.value = v; prefs.edit().putInt("audioOffsetMs", v).apply()
+        _audioOffset.value = v; prefs.edit().putInt("audioOffsetMs", v).save()
     }
 
     // --- live buffer, subtitles, followed teams, intro marks, app language ---------------
@@ -58,14 +73,14 @@ class UserStore(context: Context) {
     /** Seconds of live TV to load before starting (0 = start as fast as possible). */
     val liveBuffer: StateFlow<Int> = _liveBuffer.asStateFlow()
     fun setLiveBuffer(sec: Int) {
-        _liveBuffer.value = sec; prefs.edit().putInt("liveBufferSec", sec).apply()
+        _liveBuffer.value = sec; prefs.edit().putInt("liveBufferSec", sec).save()
     }
 
     private val _vodBuffer = MutableStateFlow(prefs.getInt("vodBufferSec", 0))
     /** Seconds of a film or episode to load ahead while it plays (0 = the player's standard 50 s). */
     val vodBuffer: StateFlow<Int> = _vodBuffer.asStateFlow()
     fun setVodBuffer(sec: Int) {
-        _vodBuffer.value = sec; prefs.edit().putInt("vodBufferSec", sec).apply()
+        _vodBuffer.value = sec; prefs.edit().putInt("vodBufferSec", sec).save()
     }
 
     data class SubtitleStyle(
@@ -95,7 +110,7 @@ class UserStore(context: Context) {
         )
         _subtitles.value = v
         prefs.edit().putBoolean("subSerif", v.serif).putInt("subSize", v.size)
-            .putInt("subBg", v.background).putInt("subPos", v.position).apply()
+            .putInt("subBg", v.background).putInt("subPos", v.position).save()
     }
 
     private val _follow = MutableStateFlow(loadList("follow").ifEmpty { if (prefs.contains("follow")) emptyList() else DEFAULT_FOLLOW })
@@ -104,7 +119,7 @@ class UserStore(context: Context) {
     fun setFollow(list: List<String>) {
         val v = list.map { it.trim() }.filter { it.length >= 3 }.distinctBy { it.lowercase() }
         _follow.value = v
-        prefs.edit().putString("follow", JSONArray(v).toString()).apply()
+        prefs.edit().putString("follow", JSONArray(v).toString()).save()
     }
 
     private val _channelLists = MutableStateFlow(loadChannelLists())
@@ -121,7 +136,7 @@ class UserStore(context: Context) {
         _channelLists.value = m
         val json = JSONObject()
         for ((k, v) in m) json.put(k, JSONArray(v.toList()))
-        prefs.edit().putString("channelLists", json.toString()).apply()
+        prefs.edit().putString("channelLists", json.toString()).save()
         return added
     }
 
@@ -146,7 +161,7 @@ class UserStore(context: Context) {
     }
     fun setIntroMark(key: String, start: Long, end: Long) {
         introMarks[key] = "$start|$end"
-        prefs.edit().putString("introMarks", JSONObject(introMarks as Map<*, *>).toString()).apply()
+        prefs.edit().putString("introMarks", JSONObject(introMarks as Map<*, *>).toString()).save()
     }
 
     private val _language = MutableStateFlow(
@@ -155,13 +170,15 @@ class UserStore(context: Context) {
     /** "en" or "es". */
     val language: StateFlow<String> = _language.asStateFlow()
     fun setLanguage(lang: String) {
-        _language.value = lang; prefs.edit().putString("appLanguage", lang).apply()
+        _language.value = lang; prefs.edit().putString("appLanguage", lang).save()
     }
 
     // --- moving everything to another device ----------------------------------------------
 
     /** All settings and personal data as one JSON document. */
     fun export(): String {
+        persistProgress()
+        writer.submit(Runnable {}).get() // anything still being saved goes in too
         val s = JSONObject(); val i = JSONObject(); val b = JSONObject(); val l = JSONObject(); val ss = JSONObject()
         for ((k, v) in prefs.all) when (v) {
             is String -> s.put(k, v)
@@ -177,6 +194,7 @@ class UserStore(context: Context) {
     fun import(json: String) {
         val o = JSONObject(json)
         if (o.optInt("tutv") != 1) throw IllegalArgumentException("Not a TUTV settings file")
+        writer.submit(Runnable {}).get()
         val e = prefs.edit().clear()
         o.optJSONObject("s")?.let { m -> for (k in m.keys()) e.putString(k, m.getString(k)) }
         o.optJSONObject("i")?.let { m -> for (k in m.keys()) e.putInt(k, m.getInt(k)) }
@@ -199,7 +217,7 @@ class UserStore(context: Context) {
     fun setTrackPref(key: String, value: String) {
         if (trackPrefs[key] == value) return
         trackPrefs[key] = value
-        prefs.edit().putString("trackPrefs", JSONObject(trackPrefs as Map<*, *>).toString()).apply()
+        prefs.edit().putString("trackPrefs", JSONObject(trackPrefs as Map<*, *>).toString()).save()
     }
 
     private val _favorites = MutableStateFlow(prefs.getStringSet("favorites", emptySet())!!.toSet())
@@ -220,7 +238,7 @@ class UserStore(context: Context) {
         for (u in urls) { m.remove(u); m[u] = showId }
         while (m.size > 4000) m.remove(m.keys.first())
         _episodeShow.value = m
-        prefs.edit().putString("episodeShow", JSONObject(m as Map<*, *>).toString()).apply()
+        saveJson("episodeShow") { JSONObject(m as Map<*, *>).toString() }
     }
 
     private val _showLanguage = MutableStateFlow(loadMap("showLanguage"))
@@ -228,25 +246,25 @@ class UserStore(context: Context) {
 
     fun setPlaylistUrl(url: String) {
         _playlistUrl.value = url.trim()
-        prefs.edit().putString("playlistUrl", url.trim()).apply()
+        prefs.edit().putString("playlistUrl", url.trim()).save()
     }
 
     fun setLanguages(langs: Set<String>) {
         _languages.value = langs
-        prefs.edit().putStringSet("languages", langs).apply()
+        prefs.edit().putStringSet("languages", langs).save()
     }
 
     fun setTmdbKey(k: String) {
-        _tmdbKey.value = k.trim(); prefs.edit().putString("tmdbKey", k.trim()).apply()
+        _tmdbKey.value = k.trim(); prefs.edit().putString("tmdbKey", k.trim()).save()
     }
 
     fun setOmdbKey(k: String) {
-        _omdbKey.value = k.trim(); prefs.edit().putString("omdbKey", k.trim()).apply()
+        _omdbKey.value = k.trim(); prefs.edit().putString("omdbKey", k.trim()).save()
     }
 
     fun setUserAgent(ua: String) {
         val v = ua.trim().ifEmpty { DEFAULT_UA }
-        _userAgent.value = v; prefs.edit().putString("userAgent", v).apply()
+        _userAgent.value = v; prefs.edit().putString("userAgent", v).save()
     }
 
     // --- favorites: "m:<movieId>", "s:<showId>", "l:<url>" -------------------------------
@@ -257,23 +275,34 @@ class UserStore(context: Context) {
         val s = _favorites.value.toMutableSet()
         if (!s.remove(key)) s.add(key)
         _favorites.value = s
-        prefs.edit().putStringSet("favorites", s).apply()
+        prefs.edit().putStringSet("favorites", s).save()
     }
 
     // --- progress -----------------------------------------------------------------------
 
-    fun saveProgress(url: String, position: Long, duration: Long) {
+    private var progressSavedAt = 0L
+
+    /** [toDisk] false = while playing: noted at once, but written to storage every half minute. */
+    fun saveProgress(url: String, position: Long, duration: Long, toDisk: Boolean = true) {
         if (duration <= 0) return
         val m = _progress.value.toMutableMap()
         m[url] = Progress(position, duration, System.currentTimeMillis())
         // keep the map bounded
         if (m.size > 2000) {
-            m.entries.sortedBy { it.value.updatedAt }.take(m.size - 2000).forEach { m.remove(it.key) }
+            m.entries.sortedBy { it.value.updatedAt }.take(m.size - 2000).map { it.key }.forEach { m.remove(it) }
         }
         _progress.value = m
-        val json = JSONObject()
-        for ((k, p) in m) json.put(k, JSONArray().put(p.position).put(p.duration).put(p.updatedAt))
-        prefs.edit().putString("progress", json.toString()).apply()
+        if (toDisk || System.currentTimeMillis() - progressSavedAt > 30_000) persistProgress()
+    }
+
+    private fun persistProgress() {
+        progressSavedAt = System.currentTimeMillis()
+        val m = _progress.value
+        saveJson("progress") {
+            val json = JSONObject()
+            for ((k, p) in m) json.put(k, JSONArray().put(p.position).put(p.duration).put(p.updatedAt))
+            json.toString()
+        }
     }
 
     /**
@@ -301,15 +330,13 @@ class UserStore(context: Context) {
             val e = LinkedHashMap(_episodeShow.value); e.putAll(missing)
             while (e.size > 4000) e.remove(e.keys.first())
             _episodeShow.value = e
-            prefs.edit().putString("episodeShow", JSONObject(e as Map<*, *>).toString()).apply()
+            saveJson("episodeShow") { JSONObject(e as Map<*, *>).toString() }
         }
     }
 
     private fun saveAll(m: Map<String, Progress>) {
         _progress.value = m
-        val json = JSONObject()
-        for ((k, p) in m) json.put(k, JSONArray().put(p.position).put(p.duration).put(p.updatedAt))
-        prefs.edit().putString("progress", json.toString()).apply()
+        persistProgress()
     }
 
     private val _syncToken = MutableStateFlow(prefs.getString("syncToken", "") ?: "")
@@ -317,12 +344,12 @@ class UserStore(context: Context) {
     val syncToken: StateFlow<String> = _syncToken.asStateFlow()
     fun setSyncToken(t: String) {
         if (t.trim() != _syncToken.value) setSyncGistId("")
-        _syncToken.value = t.trim(); prefs.edit().putString("syncToken", t.trim()).apply()
+        _syncToken.value = t.trim(); prefs.edit().putString("syncToken", t.trim()).save()
     }
     private val _syncGistId = MutableStateFlow(prefs.getString("syncGistId", "") ?: "")
     val syncGistId: StateFlow<String> = _syncGistId.asStateFlow()
     fun setSyncGistId(id: String) {
-        _syncGistId.value = id; prefs.edit().putString("syncGistId", id).apply()
+        _syncGistId.value = id; prefs.edit().putString("syncGistId", id).save()
     }
 
     private val _watchLater = MutableStateFlow(loadList("watchLater"))
@@ -333,7 +360,7 @@ class UserStore(context: Context) {
         val l = _watchLater.value
         val v = if (key in l) l - key else listOf(key) + l
         _watchLater.value = v
-        prefs.edit().putString("watchLater", JSONArray(v).toString()).apply()
+        prefs.edit().putString("watchLater", JSONArray(v).toString()).save()
     }
 
     fun clearHistory() {
@@ -341,7 +368,7 @@ class UserStore(context: Context) {
         val now = System.currentTimeMillis()
         saveAll(_progress.value.mapValues { (_, p) -> Progress(0, p.duration, now) })
         _recentLive.value = emptyList()
-        prefs.edit().remove("recentLive").apply()
+        prefs.edit().remove("recentLive").save()
     }
 
     private fun loadProgress(): Map<String, Progress> {
@@ -364,13 +391,13 @@ class UserStore(context: Context) {
     fun addRecentLive(url: String) {
         val l = (listOf(url) + _recentLive.value.filter { it != url }).take(30)
         _recentLive.value = l
-        prefs.edit().putString("recentLive", JSONArray(l).toString()).apply()
+        prefs.edit().putString("recentLive", JSONArray(l).toString()).save()
     }
 
     fun setShowLanguage(showId: String, lang: String) {
         val m = _showLanguage.value + (showId to lang)
         _showLanguage.value = m
-        prefs.edit().putString("showLanguage", JSONObject(m as Map<*, *>).toString()).apply()
+        prefs.edit().putString("showLanguage", JSONObject(m as Map<*, *>).toString()).save()
     }
 
     private fun loadList(key: String): List<String> = try {

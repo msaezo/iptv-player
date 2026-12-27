@@ -35,7 +35,11 @@ data class Entry(
         get() = listOfNotNull(Tags.shortLabel(language), quality).joinToString(" · ")
 }
 
-/** A movie title merging every version (language / quality) found in the playlist. */
+/**
+ * A movie title merging every version (language / quality) found in the playlist.
+ * There are tens of thousands of these, so what can be worked out from the few versions is
+ * not stored (a `lazy` costs about 40 bytes each, used or not).
+ */
 data class Movie(
     val id: String,
     val title: String,
@@ -43,10 +47,10 @@ data class Movie(
     val poster: String?,
     val versions: List<Entry>,
 ) {
-    val groups: Set<String> by lazy { versions.mapTo(LinkedHashSet()) { it.group } }
-    val languages: List<String> by lazy { versions.map { it.language }.distinct() }
-    val rating: Double? by lazy { versions.mapNotNull { it.rating }.maxOrNull() }
-    val added: Long by lazy { versions.maxOf { it.added } }
+    val groups: Set<String> get() = versions.mapTo(LinkedHashSet()) { it.group }
+    val languages: List<String> get() = versions.map { it.language }.distinct()
+    val rating: Double? get() = versions.mapNotNull { it.rating }.maxOrNull()
+    val added: Long get() = versions.maxOf { it.added }
 }
 
 /** One episode, possibly available in several versions. */
@@ -70,16 +74,14 @@ data class Show(
 ) {
     /** True while episodes still have to be fetched from the server. */
     val needsLoading: Boolean get() = episodes.isEmpty() && sources.isNotEmpty()
-    val seasons: List<Int> by lazy { episodes.map { it.season }.distinct().sorted() }
-    val groups: Set<String> by lazy {
+    val seasons: List<Int> get() = episodes.map { it.season }.distinct().sorted()
+    val groups: Set<String> get() =
         episodes.flatMapTo(LinkedHashSet()) { ep -> ep.versions.map { it.group } } + sources.map { it.group }
-    }
-    val languages: List<String> by lazy {
+    val languages: List<String> get() =
         (episodes.flatMap { ep -> ep.versions.map { it.language } } + sources.map { it.language }).distinct()
-    }
-    val rating: Double? by lazy { sources.mapNotNull { it.rating }.maxOrNull() }
-    val year: Int? by lazy { sources.firstNotNullOfOrNull { it.year } }
-    val added: Long by lazy { sources.maxOfOrNull { it.added } ?: 0L }
+    val rating: Double? get() = sources.mapNotNull { it.rating }.maxOrNull()
+    val year: Int? get() = sources.firstNotNullOfOrNull { it.year }
+    val added: Long get() = sources.maxOfOrNull { it.added } ?: 0L
     fun episodesOf(season: Int): List<Episode> = episodes.filter { it.season == season }
 }
 

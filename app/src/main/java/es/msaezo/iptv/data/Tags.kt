@@ -306,6 +306,12 @@ object Tags {
             .lowercase()
             .ifEmpty { fold(original).lowercase().trim() }
 
+    /** The words of a search as they appear in merge keys; "4K" and the like are ignored if there is more. */
+    fun searchTerms(query: String): List<String> {
+        val all = tokens(query)
+        return all.filter { it !in noiseTokens }.ifEmpty { all }.map { it.lowercase() }
+    }
+
     /** Display title with language / quality / service tags removed. */
     fun displayTitle(title: String): String {
         // "Shameless_eng", "Dark_ES_4K": tags glued on with underscores, in any letter case.
