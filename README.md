@@ -16,6 +16,12 @@ Every push to `main` builds a signed APK and publishes it under **Releases**:
 
 On Fire TV: install the *Downloader* app, allow it to install unknown apps, and enter the URL above.
 
+### Coming from 1.0.26 or older
+Newer versions are signed with a different key and install as a separate app. Before removing the old TUTV, copy its settings: *Settings → Other devices* in both apps.
+
+### Signing
+CI signs with the repository secrets `TUTV_KEYSTORE_BASE64` and `TUTV_KEYSTORE_PASSWORD`. Never commit a keystore.
+
 ## Setup in the app
 Settings → paste your M3U URL → *Save & load*. Optionally add free TMDB and OMDb keys for collections and ratings.
 
