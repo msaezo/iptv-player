@@ -4,12 +4,18 @@ plugins {
     id("org.jetbrains.kotlin.plugin.compose")
 }
 
+// The signing key is never in the repository. CI passes it from GitHub secrets; without it
+// (pull requests, local builds) the release APK is left unsigned.
+val keystorePath: String? = System.getenv("TUTV_KEYSTORE_FILE")?.takeIf { it.isNotBlank() }
+
 android {
     namespace = "es.msaezo.iptv"
     compileSdk = 35
 
     defaultConfig {
-        applicationId = "es.msaezo.iptv"
+        // Not the namespace: up to 1.0.26 the app was es.msaezo.iptv, signed with a key that was
+        // public. A new id installs next to that one, so its settings can be copied across.
+        applicationId = "es.msaezo.tutv"
         minSdk = 22
         targetSdk = 35
         versionCode = (System.getenv("GITHUB_RUN_NUMBER") ?: "1").toInt()
@@ -17,11 +23,11 @@ android {
     }
 
     signingConfigs {
-        create("release") {
-            storeFile = file("release.keystore")
-            storePassword = "iptvplayer"
-            keyAlias = "iptv"
-            keyPassword = "iptvplayer"
+        if (keystorePath != null) create("release") {
+            storeFile = file(keystorePath)
+            storePassword = System.getenv("TUTV_KEYSTORE_PASSWORD")
+            keyAlias = "tutv"
+            keyPassword = System.getenv("TUTV_KEYSTORE_PASSWORD")
         }
     }
 
@@ -30,10 +36,7 @@ android {
             isMinifyEnabled = true
             isShrinkResources = true
             proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
-            signingConfig = signingConfigs.getByName("release")
-        }
-        debug {
-            signingConfig = signingConfigs.getByName("release")
+            signingConfig = signingConfigs.findByName("release")
         }
     }
 
